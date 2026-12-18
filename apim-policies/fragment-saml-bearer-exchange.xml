@@ -1,0 +1,125 @@
+<!--
+  Policy Fragment: saml-bearer-exchange
+  ========================================
+  Implements per-user delegation to a backend system (e.g. SAP NetWeaver
+  Gateway) via the OAuth 2.0 SAML Bearer Assertion Flow:
+
+    1. Calls a signing service (production: an Azure Function backed by
+       an Azure Key Vault certificate) to build + sign a short-lived
+       SAML 2.0 assertion whose NameID is the real end-user's identity
+       (context.Variables["delegated-user-upn"], set by the
+       validate-caller-app-identity fragment).
+    2. Exchanges that assertion with the backend's OAuth token endpoint
+       using grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer.
+    3. Sets the resulting backend-issued, user-scoped access token as the
+       outbound Authorization header for the backend REST/OData call.
+
+  This differs from an app-only + parameter pattern: the backend system
+  itself validates the signed assertion and mints a token scoped to the
+  real user, so the backend's own permission model enforces what that
+  specific user can do - not the calling application's identity.
+
+  Required Named Values:
+    - SamlSignerUrl        : e.g. https://<signer-host>/sign-saml-assertion
+    - BackendTokenEndpointUrl : e.g. https://<backend-host>/oauth2/token
+    - BackendOAuthClientId    : client_id presented to the backend's OAuth layer
+    - BackendOAuthClientSecret: client_secret (store as a "secret" Named Value)
+    - SamlAssertionIssuer     : Issuer value the backend is configured to trust
+    - SamlAssertionAudience   : must match the backend's configured trust audience
+
+  Usage in an operation/API policy, AFTER validate-caller-app-identity:
+      <inbound>
+          <include-fragment fragment-id="validate-caller-app-identity" />
+          <include-fragment fragment-id="saml-bearer-exchange" />
+          ...
+      </inbound>
+
+  Note: attributes below use single-quote XML delimiters wherever the
+  embedded C# expression needs double-quoted string literals, and any
+  literal `<`/`>` inside those attributes is escaped as `&lt;`/`&gt;`.
+  Multi-line C# bodies are wrapped in <![CDATA[ ... ]]> for readability.
+-->
+<fragment>
+    <choose>
+        <when condition='@(string.IsNullOrEmpty((string)context.Variables.GetValueOrDefault&lt;string&gt;("delegated-user-upn", "")))'>
+            <return-response>
+                <set-status code="400" reason="Bad Request" />
+                <set-body><![CDATA[@("{\"error\":\"no_user_identity\",\"detail\":\"Could not resolve the end-user identity for this request.\"}")]]></set-body>
+            </return-response>
+        </when>
+    </choose>
+
+    <!-- Capture Named Values as plain-text variables before any C# @{} block
+         references them - see the note above about {{NamedValue}}
+         substitution not reliably applying inside compiled C# code. -->
+    <set-variable name='np-saml-issuer' value='{{SamlAssertionIssuer}}' />
+    <set-variable name='np-saml-audience' value='{{SamlAssertionAudience}}' />
+    <set-variable name='np-backend-client-id' value='{{BackendOAuthClientId}}' />
+    <set-variable name='np-backend-client-secret' value='{{BackendOAuthClientSecret}}' />
+
+    <!-- Step 1: request a signed SAML assertion naming the real end user -->
+    <send-request mode="new" response-variable-name="saml-signer-response" timeout="10" ignore-error="false">
+        <set-url>{{SamlSignerUrl}}</set-url>
+        <set-method>POST</set-method>
+        <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+        </set-header>
+        <set-body><![CDATA[@{
+            return new JObject(
+                new JProperty("nameId", context.Variables.GetValueOrDefault<string>("delegated-user-upn")),
+                new JProperty("issuer", context.Variables.GetValueOrDefault<string>("np-saml-issuer")),
+                new JProperty("audience", context.Variables.GetValueOrDefault<string>("np-saml-audience"))
+            ).ToString();
+        }]]></set-body>
+    </send-request>
+
+    <set-variable name='saml-assertion-b64' value='@{
+        var resp = ((IResponse)context.Variables["saml-signer-response"]).Body.As&lt;JObject&gt;();
+        return (string)resp["samlAssertionBase64"];
+    }' />
+
+    <!-- Step 2: exchange the SAML assertion for a backend access token scoped
+         to this user -->
+    <send-request mode="new" response-variable-name="backend-token-response" timeout="10" ignore-error="false">
+        <set-url>{{BackendTokenEndpointUrl}}</set-url>
+        <set-method>POST</set-method>
+        <set-header name="Content-Type" exists-action="override">
+            <value>application/x-www-form-urlencoded</value>
+        </set-header>
+        <set-body><![CDATA[@{
+            return "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer"
+                + "&assertion=" + System.Net.WebUtility.UrlEncode((string)context.Variables["saml-assertion-b64"])
+                + "&client_id=" + System.Net.WebUtility.UrlEncode(context.Variables.GetValueOrDefault<string>("np-backend-client-id"))
+                + "&client_secret=" + System.Net.WebUtility.UrlEncode(context.Variables.GetValueOrDefault<string>("np-backend-client-secret"));
+        }]]></set-body>
+    </send-request>
+
+    <choose>
+        <when condition='@(((IResponse)context.Variables["backend-token-response"]).StatusCode != 200)'>
+            <return-response>
+                <set-status code="502" reason="Bad Gateway" />
+                <set-body><![CDATA[@{
+                    var resp = (IResponse)context.Variables["backend-token-response"];
+                    return "{\"error\":\"saml_bearer_exchange_failed\",\"backendStatusCode\":" + resp.StatusCode + ",\"detail\":" + resp.Body.As<string>(preserveContent: true) + "}";
+                }]]></set-body>
+            </return-response>
+        </when>
+    </choose>
+
+    <set-variable name='backend-access-token' value='@{
+        var resp = ((IResponse)context.Variables["backend-token-response"]).Body.As&lt;JObject&gt;();
+        return (string)resp["access_token"];
+    }' />
+
+    <!-- Step 3: forward to the backend with the user-scoped token; the
+         caller's original application token is intentionally NOT forwarded
+         downstream -->
+    <set-header name="Authorization" exists-action="override">
+        <value>@("Bearer " + (string)context.Variables["backend-access-token"])</value>
+    </set-header>
+
+    <!-- Audit trail header for Log Analytics / App Insights correlation -->
+    <set-header name="X-Delegated-User-Upn" exists-action="override">
+        <value>@((string)context.Variables["delegated-user-upn"])</value>
+    </set-header>
+</fragment>

@@ -1,0 +1,48 @@
+<!--
+  Policy Fragment: require-front-door-only
+  ===========================================
+  Network-layer gate: rejects any request that did not arrive via your
+  Azure Front Door profile. Front Door injects a unique, per-profile
+  header (X-Azure-FDID) into every request it forwards to its origin; a
+  caller hitting APIM's gateway hostname directly cannot forge this
+  header (Front Door strips/overwrites any client-supplied value with
+  its own before forwarding).
+
+  This is a defense-in-depth layer, NOT the only control: it blocks
+  "bypass Front Door and call APIM directly" attempts at the edge, while
+  validate-caller-app-identity still independently verifies the caller's
+  application identity and role on every request. For the strongest
+  posture, combine this with APIM IP allow-listing restricted to Front
+  Door's published backend IP ranges, and/or (Front Door Premium tier)
+  Private Link so APIM has no public inbound endpoint at all.
+
+  Required Named Value:
+    - FrontDoorId : the frontDoorId GUID of your Azure Front Door profile
+                    (Azure Portal: Front Door profile, Overview blade,
+                    Front Door ID field; or CLI: az afd profile show,
+                    query frontDoorId)
+
+  Usage (place FIRST in the inbound section, before any other fragment):
+      <inbound>
+          <include-fragment fragment-id="require-front-door-only" />
+          <include-fragment fragment-id="validate-caller-app-identity" />
+          ...
+      </inbound>
+-->
+<fragment>
+    <!-- Capture the Named Value as plain text first. {{NamedValue}}
+         substitution does not reliably apply once inside a compiled C#
+         @{} / @() expression, so values used by C# code must be resolved
+         into a context variable here, then read back via
+         context.Variables[...] inside the expression. -->
+    <set-variable name='np-front-door-id' value='{{FrontDoorId}}' />
+
+    <choose>
+        <when condition='@(context.Request.Headers.GetValueOrDefault("X-Azure-FDID", "") != context.Variables.GetValueOrDefault&lt;string&gt;("np-front-door-id"))'>
+            <return-response>
+                <set-status code="403" reason="Forbidden" />
+                <set-body><![CDATA[@("{\"error\":\"direct_access_blocked\",\"detail\":\"This API only accepts requests routed through the approved Azure Front Door endpoint.\"}")]]></set-body>
+            </return-response>
+        </when>
+    </choose>
+</fragment>

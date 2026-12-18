@@ -1,0 +1,92 @@
+<!--
+  Policy Fragment: validate-caller-app-identity
+  ================================================
+  Validates an inbound Microsoft Entra ID APPLICATION (app-only /
+  client-credentials) token presented by a calling workload's own
+  managed identity or service principal - NOT a delegated user token.
+
+  This reflects a common platform constraint: many SaaS/low-code app
+  platforms (for example, Microsoft Fabric user data functions at the
+  time of writing) cannot forward a delegated user token to an external
+  API (no OAuth On-Behalf-Of support). The caller authenticates as
+  ITSELF, and the real signed-in user's identity - already available to
+  the calling platform via its own execution context - is passed as a
+  plain request header. The downstream system's own OAuth layer (via the
+  saml-bearer-exchange fragment) then mints a token scoped to THAT user,
+  so the backend - not the caller - enforces per-user permissions.
+
+  Security properties enforced here:
+    - Token signature/issuer validated against the tenant's OpenID config
+    - Audience must match this API's registered Application ID URI
+    - Token must carry a specific application role (app-only; "roles"
+      claim, NOT "scp") proving the caller was deliberately granted this
+      capability
+    - Caller's appid must match a specific, allow-listed identity
+      (defense in depth alongside the network-layer restriction from
+      require-front-door-only)
+    - The asserted user-identity header must be present and non-empty
+
+  Required Named Values:
+    - TenantId              : Entra tenant ID (GUID)
+    - ExpectedAudience       : Application ID URI of this API
+                               (e.g. api://<backend-integration-app-id>)
+    - RequiredAppRole        : app role value the caller's token must carry
+                               (e.g. "Employee.Read.AppOnly")
+    - AllowedCallerAppId     : appId (client ID) of the ONLY caller
+                               identity this API accepts
+
+  Usage in an operation/API policy:
+      <inbound>
+          <include-fragment fragment-id="validate-caller-app-identity" />
+          ...
+      </inbound>
+-->
+<fragment>
+    <set-variable name='np-required-app-role' value='{{RequiredAppRole}}' />
+
+    <validate-jwt header-name="Authorization" failed-validation-httpcode="401"
+                  failed-validation-error-message="Unauthorized: invalid or missing application token"
+                  require-expiration-time="true" require-signed-tokens="true">
+        <openid-config url="https://login.microsoftonline.com/{{TenantId}}/v2.0/.well-known/openid-configuration" />
+        <audiences>
+            <audience>{{ExpectedAudience}}</audience>
+        </audiences>
+        <issuers>
+            <issuer>https://login.microsoftonline.com/{{TenantId}}/v2.0</issuer>
+            <issuer>https://sts.windows.net/{{TenantId}}/</issuer>
+        </issuers>
+        <required-claims>
+            <claim name="roles" match="any">
+                <value>{{RequiredAppRole}}</value>
+            </claim>
+            <claim name="appid" match="any">
+                <value>{{AllowedCallerAppId}}</value>
+            </claim>
+        </required-claims>
+    </validate-jwt>
+
+    <!-- The real end-user identity, as read by the calling platform from its
+         own execution context and forwarded as a header. APIM trusts this
+         ONLY because the call already passed the app-identity check above
+         AND arrives over the restricted network path (Front Door +
+         allow-listed origin / Private Link). -->
+    <choose>
+        <when condition='@(string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("X-User-Upn", "")))'>
+            <return-response>
+                <set-status code="400" reason="Bad Request" />
+                <set-body><![CDATA[@("{\"error\":\"missing_user_header\",\"detail\":\"X-User-Upn header is required (the end-user identity read from the calling platform's own execution context).\"}")]]></set-body>
+            </return-response>
+        </when>
+    </choose>
+
+    <set-variable name='delegated-user-upn' value='@(context.Request.Headers.GetValueOrDefault("X-User-Upn", ""))' />
+
+    <!-- Audit: record which caller application identity made this request -->
+    <set-variable name='calling-app-id' value='@{
+        var authHeader = context.Request.Headers.GetValueOrDefault("Authorization", "");
+        var rawToken = authHeader.StartsWith("Bearer ") ? authHeader.Substring(7) : authHeader;
+        Jwt jwt;
+        rawToken.TryParseJwt(out jwt);
+        return jwt?.Claims.GetValueOrDefault("appid", "unknown");
+    }' />
+</fragment>

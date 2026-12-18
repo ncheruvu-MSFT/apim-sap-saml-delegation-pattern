@@ -1,0 +1,52 @@
+<!--
+  Operation Policy: delegated backend call via SAML Bearer Assertion Flow
+  =====================================================================
+  Combines the three reusable fragments to implement:
+
+      Caller (its own application identity, e.g. a managed identity)
+        -> Front Door + WAF (edge gate, blocks direct APIM access)
+        -> APIM (validates caller app identity + role; exchanges the
+                 asserted end-user identity for a backend SAML-bearer
+                 OAuth token)
+        -> Backend REST/OData system (enforces the real end user's own
+                 permissions, because the backend itself issued the token)
+
+  Apply this at the operation level (or API level, if all operations
+  under the API share this pattern). Requires all three fragments to
+  exist in APIM first:
+      - require-front-door-only
+      - validate-caller-app-identity
+      - saml-bearer-exchange
+  and the Named Values referenced by each (see the fragment files for
+  the full list), plus:
+      - BackendRestBaseUrl : base URL of the backend REST/OData service
+-->
+<policies>
+    <inbound>
+        <base />
+        <include-fragment fragment-id="require-front-door-only" />
+        <include-fragment fragment-id="validate-caller-app-identity" />
+        <include-fragment fragment-id="saml-bearer-exchange" />
+        <!-- rate-limit-by-key is only available on Developer/Basic/Standard/
+             Premium APIM tiers, not Consumption. Uncomment if your tier
+             supports it:
+        <rate-limit-by-key calls="30" renewal-period="60"
+                            counter-key='@((string)context.Variables["delegated-user-upn"])' />
+        -->
+        <set-backend-service base-url="{{BackendRestBaseUrl}}" />
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+        <!-- Strip internal diagnostic headers before returning to the caller -->
+        <set-header name="X-Delegated-User-Upn" exists-action="delete" />
+    </outbound>
+    <on-error>
+        <base />
+        <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+        </set-header>
+    </on-error>
+</policies>
