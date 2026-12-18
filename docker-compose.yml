@@ -1,0 +1,32 @@
+version: "3.9"
+
+# Local end-to-end test harness. Run `python scripts/generate_signing_cert.py ./certs`
+# first to produce ./certs/signing-key.pem and ./certs/signing-cert.pem, then:
+#   docker compose up --build
+# This brings up both services on localhost so you can exercise the full
+# SAML Bearer Assertion Flow (sign -> exchange -> delegated call) without
+# any Azure resources, before deploying APIM/Front Door in front of them.
+
+services:
+  saml-signer:
+    build: ./services/saml_signer_service
+    ports:
+      - "8100:8100"
+    volumes:
+      - ./certs:/certs:ro
+    environment:
+      SIGNING_PRIVATE_KEY_PATH: /certs/signing-key.pem
+      SIGNING_PUBLIC_CERT_PATH: /certs/signing-cert.pem
+
+  synthetic-sap-api:
+    build: ./services/synthetic_sap_api
+    ports:
+      - "8200:8200"
+    volumes:
+      - ./certs:/certs:ro
+    environment:
+      TRUSTED_SIGNING_CERT_PATH: /certs/signing-cert.pem
+      JWT_SIGNING_SECRET: local-dev-secret-change-me
+      OAUTH_CLIENT_ID: local-dev-client
+      OAUTH_CLIENT_SECRET: local-dev-secret-change-me
+      EXPECTED_AUDIENCE: https://backend.example.internal/oauth2/token

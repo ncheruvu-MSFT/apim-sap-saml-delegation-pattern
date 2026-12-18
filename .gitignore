@@ -1,0 +1,20 @@
+# Secrets and generated material - never commit these
+scripts/config.json
+scripts/.last-*.json
+scripts/.approles.json
+scripts/.approle-assignment.json
+.generated-certs/
+certs/
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
