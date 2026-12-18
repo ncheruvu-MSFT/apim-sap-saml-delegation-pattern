@@ -1,0 +1,14 @@
+{
+  "tenant_id": "00000000-0000-0000-0000-000000000000",
+  "caller_app_id": "00000000-0000-0000-0000-000000000000",
+  "caller_app_secret": "REPLACE_WITH_YOUR_CLIENT_SECRET",
+  "api_audience": "api://00000000-0000-0000-0000-000000000000",
+  "front_door_host": "your-endpoint.azurefd.net",
+  "apim_direct_host": "your-apim-name.azure-api.net",
+  "api_base_path": "/your-api-path/api",
+  "test_users": [
+    "alice@example.com",
+    "bob@example.com",
+    "carol@example.com"
+  ]
+}
